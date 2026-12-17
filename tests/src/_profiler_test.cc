@@ -639,15 +639,141 @@ static PyObject *TestUnreadableCodeAtReportTime(PyObject *self,
   return PyUnicode_FromString(error_msg.c_str());
 }
 
-// Installs a minimal seccomp-bpf filter that fails process_vm_readv with EPERM.
-static PyObject *BlockProcessVmReadv(PyObject *self, PyObject *args) {
+static PyObject *TestPageBoundaryReads(PyObject *self, PyObject *args) {
   (void)self;
   (void)args;
+  ProfilerTestEnv env;
+
+  const size_t page_size = static_cast<size_t>(sysconf(_SC_PAGESIZE));
+  char *code_mem = static_cast<char *>(
+      mmap(nullptr, 2 * page_size, PROT_READ | PROT_WRITE,
+           MAP_PRIVATE | MAP_ANONYMOUS, -1, 0));
+  char *frame_mem = static_cast<char *>(
+      mmap(nullptr, 2 * page_size, PROT_READ | PROT_WRITE,
+           MAP_PRIVATE | MAP_ANONYMOUS, -1, 0));
+  if (code_mem == MAP_FAILED || frame_mem == MAP_FAILED) {
+    if (code_mem != MAP_FAILED) munmap(code_mem, 2 * page_size);
+    if (frame_mem != MAP_FAILED) munmap(frame_mem, 2 * page_size);
+    return PyUnicode_FromString("mmap failed");
+  }
+  if (mprotect(code_mem + page_size, page_size, PROT_NONE) != 0 ||
+      mprotect(frame_mem + page_size, page_size, PROT_NONE) != 0) {
+    munmap(code_mem, 2 * page_size);
+    munmap(frame_mem, 2 * page_size);
+    return PyUnicode_FromString("mprotect(PROT_NONE) failed");
+  }
+
+  PyCodeObject *real_co = PyCode_NewEmpty("edge.py", "edge_fn", 77);
+  const size_t co_bytes =
+      offsetof(PyCodeObject, co_code_adaptive) +
+      static_cast<size_t>(Py_SIZE(real_co)) * sizeof(_Py_CODEUNIT);
+  char *co_ptr = code_mem + page_size - co_bytes;
+  std::memcpy(co_ptr, real_co, co_bytes);
+  PyCodeObject *edge_co = reinterpret_cast<PyCodeObject *>(co_ptr);
+
+  const size_t frame_hdr = offsetof(_PyInterpreterFrame, localsplus);
+  _PyInterpreterFrame tmp = {};
+  tmp.owner = FRAME_OWNED_BY_THREAD;
+  SetFrameCode(&tmp, edge_co);
+  SetFrameInstr(&tmp, CodeStart(edge_co) + edge_co->_co_firsttraceable);
+  char *f_ptr = frame_mem + page_size - frame_hdr;
+  std::memcpy(f_ptr, &tmp, frame_hdr);
+
+  // Exact prefix flush against guard page succeeds.
+  env.Sample(reinterpret_cast<_PyInterpreterFrame *>(f_ptr));
+  // One byte past guard page fails SafeRead cleanly as [Unknown].
+  env.Sample(reinterpret_cast<_PyInterpreterFrame *>(f_ptr + 1));
+
+  PyObject *traces = env.CollectTraces();
+  std::string error_msg;
+  error_msg +=
+      expect_eq(1, count(traces, std::vector<TestFrame>{{"edge_fn", "edge.py", 77}}),
+                "ExactPageBoundary");
+  error_msg +=
+      expect_eq(1, count(traces, std::vector<TestFrame>{{"[Unknown]", "", 0}}),
+                "ShortPageBoundaryUnknown");
+  Py_DECREF(traces);
+  Py_DECREF(real_co);
+  munmap(code_mem, 2 * page_size);
+  munmap(frame_mem, 2 * page_size);
+  return PyUnicode_FromString(error_msg.c_str());
+}
+
+static PyObject *TestTwoFrameCompleteCycle(PyObject *self, PyObject *args) {
+  (void)self;
+  (void)args;
+  ProfilerTestEnv env;
+
+  std::vector<TestFrame> pair{{"cyc_a", "cyc.py", 1}, {"cyc_b", "cyc.py", 2}};
+  _PyInterpreterFrame *a = buildCallStack(&pair);
+  _PyInterpreterFrame *b = a->previous;
+  b->previous = a;
+  env.Sample(a);
+  b->previous = nullptr;
+
+  PyObject *traces = env.CollectTraces();
+  clearCallStack(a);
+  std::string error_msg;
+  std::vector<TestFrame> expected;
+  expected.reserve(kMaxFramesToCapture);
+  for (int i = 0; i < kMaxFramesToCapture; i++) {
+    expected.push_back(pair[i % 2]);
+  }
+  error_msg += expect_eq(1, count(traces, expected), "TwoFrameCycleBounded");
+  Py_DECREF(traces);
+  return PyUnicode_FromString(error_msg.c_str());
+}
+
+static PyObject *TestOddBytecodeOffset(PyObject *self, PyObject *args) {
+  (void)self;
+  (void)args;
+  ProfilerTestEnv env;
+
+  PyCodeObject *co = PyCode_NewEmpty("odd.py", "odd_fn", 10);
+  _PyInterpreterFrame *f = new _PyInterpreterFrame();
+  f->owner = FRAME_OWNED_BY_THREAD;
+  SetFrameCode(f, co);
+  // Point 1 byte past code start (odd interior offset) to confirm
+  // PyCode_Addr2Line does not crash on unaligned offsets.
+  const uintptr_t odd_addr =
+      reinterpret_cast<uintptr_t>(CodeStart(co) + co->_co_firsttraceable) + 1;
+  SetFrameInstr(f, reinterpret_cast<_Py_CODEUNIT *>(odd_addr));
+  env.Sample(f);
+  delete f;
+
+  // Resolve while `co` is still alive so PyCode_Addr2Line runs on the odd offset.
+  PyObject *traces = env.CollectTraces();
+  Py_DECREF(co);
+  std::string error_msg;
+  if (traces == nullptr || PyErr_Occurred()) {
+    PyErr_Clear();
+    error_msg = "OddBytecodeOffset raised an exception";
+  } else {
+    error_msg += expect_eq(1, static_cast<int>(PyDict_Size(traces)),
+                           "OddBytecodeOffsetRecorded");
+  }
+  Py_XDECREF(traces);
+  return PyUnicode_FromString(error_msg.c_str());
+}
+
+// Installs a minimal seccomp-bpf filter that returns `err` (default EPERM) for
+// process_vm_readv.
+static PyObject *BlockProcessVmReadv(PyObject *self, PyObject *args) {
+  (void)self;
+  int err = EPERM;
+  if (!PyArg_ParseTuple(args, "|i", &err)) {
+    return nullptr;
+  }
+  if (err < 0 || static_cast<uint32_t>(err) > SECCOMP_RET_DATA) {
+    PyErr_SetString(PyExc_ValueError, "errno out of SECCOMP_RET_DATA range");
+    return nullptr;
+  }
   struct sock_filter filter[] = {
       BPF_STMT(BPF_LD | BPF_W | BPF_ABS,
                static_cast<uint32_t>(offsetof(struct seccomp_data, nr))),
       BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, SYS_process_vm_readv, 0, 1),
-      BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ERRNO | EPERM),
+      BPF_STMT(BPF_RET | BPF_K,
+               SECCOMP_RET_ERRNO | static_cast<uint32_t>(err)),
       BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ALLOW),
   };
   struct sock_fprog prog = {
@@ -664,7 +790,7 @@ static PyObject *BlockProcessVmReadv(PyObject *self, PyObject *args) {
 }
 
 PyMethodDef Methods[] = {
-    {"block_process_vm_readv", BlockProcessVmReadv, METH_NOARGS, ""},
+    {"block_process_vm_readv", BlockProcessVmReadv, METH_VARARGS, ""},
     {"test_collect_traces", TestCollectTraces, METH_VARARGS, ""},
     {"test_collect_long_traces", TestCollectLongTraces, METH_VARARGS, ""},
     {"test_with_deallocated_code_object", TestWithDeallocatedCodeObject,
@@ -681,6 +807,10 @@ PyMethodDef Methods[] = {
     {"test_incomplete_frame", TestIncompleteFrame, METH_VARARGS, ""},
     {"test_unreadable_code_at_report_time", TestUnreadableCodeAtReportTime,
      METH_VARARGS, ""},
+    {"test_page_boundary_reads", TestPageBoundaryReads, METH_NOARGS, ""},
+    {"test_two_frame_complete_cycle", TestTwoFrameCompleteCycle, METH_NOARGS,
+     ""},
+    {"test_odd_bytecode_offset", TestOddBytecodeOffset, METH_NOARGS, ""},
     {nullptr, nullptr, 0, nullptr} /* Sentinel */
 };
 
